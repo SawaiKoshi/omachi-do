@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createStaffOperations, OPERATION_LOCK_NAME } from '../../web/staff/assets/staff-operations.mjs';
-import { createOperationJournal, OPERATION_JOURNAL_KEY, OPERATION_RECOVERY_MS } from '../../web/staff/assets/staff-operation-journal.mjs';
+import { createOperationJournal, OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY, OPERATION_RECOVERY_MS } from '../../web/staff/assets/staff-operation-journal.mjs';
 import { createCallJournal, CALL_JOURNAL_KEY } from '../../web/staff/assets/staff-call-journal.mjs';
 import { validOperationReceipt, validOperationContext, receiptMatchesCurrent } from '../../web/staff/assets/staff-operation-contract.mjs';
 
@@ -20,6 +20,15 @@ class Storage {
   getItem(k) { return this.values.get(k) ?? null; }
   setItem(k, v) { this.values.set(k, v); }
   removeItem(k) { this.values.delete(k); }
+}
+// #19 B2: record writes to the given keys on this one storage instance only.
+// Storage/CallStorage define their methods on the prototype, so restore()
+// deleting the own overrides returns the instance to its normal behaviour.
+function recordWrites(storage, keys) {
+  const calls = [], { setItem, removeItem } = storage;
+  storage.setItem = function (key, value) { if (keys.includes(key)) calls.push(['setItem', key]); return setItem.call(this, key, value); };
+  storage.removeItem = function (key) { if (keys.includes(key)) calls.push(['removeItem', key]); return removeItem.call(this, key); };
+  return { calls, restore() { delete storage.setItem; delete storage.removeItem; } };
 }
 function locks() {
   const held = new Set(), names = [];
@@ -42,6 +51,11 @@ function fixture(status = 'waiting') {
       ahead_same_size_groups: 0, party_size_groups: { '1-2': 0, '3-4': 0, '5+': 0 } },
     prediction: { status: 'model_unavailable', minutes: null, model_version: null, predicted_at: received_at, warnings: [] } } };
 }
+function otherFixture(status) {
+  const value = fixture(status);
+  Object.assign(value.reception, { id: OTHER, display_number: '20261112-2', reception_order: 2 });
+  return value;
+}
 function receipt(row, body, outcome = 'state_changed') {
   const reception = clone(row); delete reception.revision; delete reception.allowed_actions; delete reception.valid_seating_event;
   return { operation_id: body.operation_id, reception_id: row.id, action: body.action, outcome, response_status: 200,
@@ -61,7 +75,7 @@ function harness(t, options = {}) {
   const data = fixture(options.status), ledger = options.ledger ?? new Map(), requests = [];
   const auth = { active: true, ready: true, csrf: 'synthetic-memory-only', version: 1 };
   let authFailures = 0, issuedIds = 0;
-  let time = TIME, contexts = 0;
+  let time = TIME, contexts = 0, other = otherFixture('waiting');
   const env = { location: { protocol: 'https:', hostname: 'staff.localhost' },
     navigator: { locks: lockManager }, sessionStorage: storage, crypto: { randomUUID() { issuedIds++; return randomUUID(); } }, AbortController,
     setTimeout, clearTimeout, ...options.env };
@@ -71,6 +85,9 @@ function harness(t, options = {}) {
       : { authFailure: () => { authFailures++; auth.active = false; auth.version++; } }),
     fetchImpl: async (url, request) => {
       requests.push({ url, ...request });
+      // #19 B1: OTHER gets its own valid context, so a refused prepare(OTHER)
+      // cannot be explained by response validation. Not counted in `contexts`.
+      if (url === `/staff/receptions/${OTHER}/operation-context`) return response(other, 200, options.actions);
       if (url.endsWith('/operation-context')) {
         contexts++;
         const override = await options.context?.(contexts, data, request);
@@ -99,6 +116,7 @@ function harness(t, options = {}) {
     } });
   t.after(() => client.stop());
   return { client, data, ledger, storage, requests, auth, env, authFailures: () => authFailures, issuedIds: () => issuedIds, setTime: v => { time = v; },
+    setOtherStatus: s => { other = otherFixture(s); },
     posts: () => requests.filter(r => r.method === 'POST'),
     async execute(action = 'call') { return client.confirm(await client.prepare(action, ID)); } };
 }
@@ -305,6 +323,7 @@ for (const stage of ['context', 'post', 'unknown']) {
     if (stage === 'unknown') assert.equal(await h.execute(), false);
     else { pending = h.execute(); await entered.promise; }
     const journal = h.client.status().journal, stored = [...h.storage.values], ids = h.issuedIds();
+    const writes = recordWrites(h.storage, [OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY]);
     if (stage === 'context') {
       assert.equal(journal.kind, 'empty'); assert.equal(h.client.status().busy, true);
       assert.equal(h.posts().length, 0); assert.equal(ids, 0);
@@ -328,11 +347,25 @@ for (const stage of ['context', 'post', 'unknown']) {
     assert.equal(h.issuedIds(), ids);
     assert.deepEqual(h.client.status().journal, journal);
     assert.deepEqual([...h.storage.values], stored);
+    assert.deepEqual(writes.calls, [], 'no write to A\'s journal or guard while OTHER is tried');
+    writes.restore();
     if (stage === 'context') { gate.resolve(response(h.data)); assert.equal(await pending, true); }
     else if (stage === 'post') { gate.resolve(response([...h.ledger.values()][0])); assert.equal(await pending, true); }
     else assert.equal(await h.client.lookup(), true);
     assert.equal(h.client.status().journal.kind, 'empty');
     assert.equal(h.posts().length, 1);
+    // #19 B1 control: once A has settled, the same harness answers OTHER and
+    // prepare() succeeds, so the nulls above came from the in-flight guard.
+    for (const action of ['call', 'absent']) {
+      h.setOtherStatus(action === 'call' ? 'waiting' : 'called');
+      const ticket = await h.client.prepare(action, OTHER);
+      assert.ok(ticket, `${action} on OTHER can be prepared once A has settled`);
+      assert.equal(ticket.context.reception.id, OTHER);
+    }
+    assert.deepEqual(h.requests.filter(r => r.url.includes(OTHER)).map(r => r.url),
+      Array(2).fill(`/staff/receptions/${OTHER}/operation-context`));
+    assert.equal(h.posts().length, 1);
+    assert.equal(h.client.status().journal.kind, 'empty');
   });
 }
 
