@@ -286,6 +286,15 @@ class CallStorage {
   setItem(key, value) { if (this.fail) throw new Error('storage unavailable'); this.values.set(key, value); }
   removeItem(key) { if (this.fail) throw new Error('storage unavailable'); this.values.delete(key); }
 }
+// #19 B2: record writes to the given keys on this one storage instance only.
+// Storage/CallStorage define their methods on the prototype, so restore()
+// deleting the own overrides returns the instance to its normal behaviour.
+function recordWrites(storage, keys) {
+  const calls = [], { setItem, removeItem } = storage;
+  storage.setItem = function (key, value) { if (keys.includes(key)) calls.push(['setItem', key]); return setItem.call(this, key, value); };
+  storage.removeItem = function (key) { if (keys.includes(key)) calls.push(['removeItem', key]); return removeItem.call(this, key); };
+  return { calls, restore() { delete storage.setItem; delete storage.removeItem; } };
+}
 
 function callReceipt(row, body, outcome = 'state_changed') {
   const receipt = Object.fromEntries(['id', 'display_number', 'reception_order', 'received_at', 'adults', 'children',
@@ -3250,6 +3259,7 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     const journal = h.storage.getItem(OPERATION_JOURNAL_KEY), guard = h.storage.getItem(OPERATION_JOURNAL_GUARD_KEY);
     const stored = [...h.storage.values], message = h.el('call-status-message').textContent;
     const posts = h.posts().length, uuids = issued, originalB = structuredClone(h.rows[1]), since = h.requests.length;
+    const writes = recordWrites(h.storage, [OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY]);
     const attemptMenu = async () => {
       const item = await openRow(rowB.id);
       assert.match(h.el('row-menu-title').textContent, /002番/);
@@ -3282,6 +3292,8 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), journal);
     assert.equal(h.storage.getItem(OPERATION_JOURNAL_GUARD_KEY), guard);
     assert.deepEqual([...h.storage.values], stored);
+    assert.deepEqual(writes.calls, [], 'B left A\'s journal and guard untouched (no rewrite, no write-and-restore)');
+    writes.restore();
     assert.equal(h.el('call-operation-id').textContent, shownId);
     // In the 'refresh' stage A's own "confirmed, list unverified" message was set
     // without a render; the rejected B click renders it (current render timing).
