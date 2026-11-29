@@ -354,8 +354,7 @@ for (const stage of ['context', 'post', 'unknown']) {
     else assert.equal(await h.client.lookup(), true);
     assert.equal(h.client.status().journal.kind, 'empty');
     assert.equal(h.posts().length, 1);
-    // #19 B1 control: once A has settled, the same harness answers OTHER and
-    // prepare() succeeds, so the nulls above came from the in-flight guard.
+    // #19 B1 control: once A has settled, the same harness lets prepare() succeed for OTHER.
     for (const action of ['call', 'absent']) {
       h.setOtherStatus(action === 'call' ? 'waiting' : 'called');
       const ticket = await h.client.prepare(action, OTHER);
