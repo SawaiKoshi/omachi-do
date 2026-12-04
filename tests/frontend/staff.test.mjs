@@ -3248,10 +3248,16 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
         assert.equal(h.rows[0].status, seatLab ? 'seated' : 'called');
       } else assert.ok(h.storage.getItem(OPERATION_JOURNAL_KEY));
     }
-    if (stage === 'unknown') assert.match(h.el('call-status-message').textContent, /結果不明/);
-    // #16: A's confirmed result is rendered as soon as its list refresh starts.
-    else if (stage === 'refresh') assert.equal(h.el('call-status-message').textContent, '操作結果は確定しました。最新一覧を確認しています。');
-    else assert.ok(h.el('call-status-message').textContent.includes(`${rowA.display_number}の${word[actionA]}を処理中です`));
+    // #16 R1: each stage's message is a fixed expectation defined here, never the
+    // displayed text read back. 'refresh' renders A's confirmed result as soon as
+    // its list refresh starts; no other stage may claim a confirmed result.
+    const message = {
+      context: `${rowA.display_number}の${word[actionA]}を処理中です。結果が確定するまで新しい操作はできません。`,
+      post: `${rowA.display_number}の${word[actionA]}を処理中です。結果が確定するまで新しい操作はできません。`,
+      unknown: '結果不明・要照会です。通信失敗・404・タイムアウトは未実行の証明になりません。新しい操作は停止しています。',
+      refresh: '操作結果は確定しました。最新一覧を確認しています。',
+    }[stage];
+    assert.equal(h.el('call-status-message').textContent, message);
     // A's operation ID comes from its recovery journal; the context stage has none
     // yet and the refresh stage has already resolved it.
     const idA = ['context', 'refresh'].includes(stage) ? null : JSON.parse(h.storage.getItem(OPERATION_JOURNAL_KEY)).operation_id;
@@ -3259,7 +3265,7 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     const shownId = idA ? `操作ID：${idA}` : '';
 
     const journal = h.storage.getItem(OPERATION_JOURNAL_KEY), guard = h.storage.getItem(OPERATION_JOURNAL_GUARD_KEY);
-    const stored = [...h.storage.values], message = h.el('call-status-message').textContent;
+    const stored = [...h.storage.values];
     const posts = h.posts().length, uuids = issued, originalB = structuredClone(h.rows[1]), since = h.requests.length;
     const writes = recordWrites(h.storage, [OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY]);
     const attemptMenu = async () => {
