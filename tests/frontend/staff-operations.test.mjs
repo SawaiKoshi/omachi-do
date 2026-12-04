@@ -83,6 +83,7 @@ function harness(t, options = {}) {
     ...(Object.hasOwn(options, 'authFailure')
       ? options.authFailure === undefined ? {} : { authFailure: () => { authFailures++; return options.authFailure(auth); } }
       : { authFailure: () => { authFailures++; auth.active = false; auth.version++; } }),
+    ...(Object.hasOwn(options, 'recorded') ? { recorded: options.recorded } : {}),
     fetchImpl: async (url, request) => {
       requests.push({ url, ...request });
       // #19 B1: OTHER gets its own valid context, so a refused prepare(OTHER)
@@ -881,5 +882,90 @@ for (const status of [401, 403]) {
     assert.equal(h.client.status().authExpired, true);
     assert.equal(await h.client.retry(), false);
     assert.equal(h.posts().length, 1);
+  });
+}
+
+// #16: the display-only `recorded` notification fires once per new operation,
+// after the journal record is persisted and verified and before its POST is
+// sent. It is never awaited, and a throw or rejection cannot change the POST,
+// the journal, the guard or the operation ID.
+test('recorded fires once after the journal is persisted and before the POST is sent', async t => {
+  const calls = [];
+  const h = harness(t, { recorded: (...args) => {
+    calls.push({ args, journal: JSON.parse(h.storage.getItem(OPERATION_JOURNAL_KEY)),
+      guard: h.storage.getItem(OPERATION_JOURNAL_GUARD_KEY), posts: h.posts().length, issued: h.issuedIds(),
+      state: h.client.status() });
+  } });
+  assert.equal(await h.execute(), true);
+  assert.equal(calls.length, 1); assert.deepEqual(calls[0].args, []);
+  assert.equal(calls[0].posts, 0, 'no POST has been sent yet');
+  assert.equal(calls[0].issued, 1);
+  assert.ok(calls[0].guard, 'the journal guard is already written');
+  assert.equal(calls[0].state.journal.kind, 'pending');
+  assert.equal(calls[0].state.journal.record.operation_id, calls[0].journal.operation_id);
+  assert.equal(calls[0].state.busy, true);
+  assert.equal(h.posts().length, 1);
+  assert.deepEqual(JSON.parse(h.posts()[0].body), calls[0].journal.request);
+  assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), null);
+});
+
+test('recorded is not called when no operation is recorded, nor by lookup or retry', async t => {
+  let calls = 0;
+  const changed = harness(t, { recorded: () => { calls++; }, context: n => {
+    if (n === 2) return response({ ...fixture(), reception: { ...fixture().reception, revision: 5 } });
+  } });
+  assert.equal(await changed.execute(), false);
+  assert.equal(changed.posts().length, 0); assert.equal(changed.issuedIds(), 0); assert.equal(calls, 0);
+
+  const failing = harness(t, { recorded: () => { calls++; } });
+  const ticket = await failing.client.prepare('call', ID);
+  const set = failing.storage.setItem.bind(failing.storage);
+  failing.storage.setItem = (k, v) => { if (k === OPERATION_JOURNAL_KEY) throw Error('quota'); set(k, v); };
+  assert.equal(await failing.client.confirm(ticket), false);
+  assert.equal(failing.client.status().journal.kind, 'blocked');
+  assert.equal(failing.posts().length, 0); assert.equal(calls, 0);
+
+  let posts = 0;
+  const lost = harness(t, { recorded: () => { calls++; }, lookup: () => response({}, 404),
+    post: () => { if (++posts === 1) throw Error('lost'); } });
+  assert.equal(await lost.execute(), false);
+  assert.equal(calls, 1);
+  assert.equal(await lost.client.lookup(), false);
+  assert.equal(await lost.client.retry(), true);
+  assert.equal(lost.posts().length, 2); assert.equal(lost.posts()[0].body, lost.posts()[1].body);
+  assert.equal(calls, 1, 'lookup and retry keep the already displayed ID');
+});
+
+for (const kind of ['throw', 'reject', 'thenable-throw', 'pending']) {
+  test(`recorded that ${kind}s cannot delay, reorder or change the POST`, async t => {
+    const unhandled = [];
+    const listener = reason => { unhandled.push(reason); };
+    process.on('unhandledRejection', listener);
+    t.after(() => { process.off('unhandledRejection', listener); });
+    let calls = 0;
+    const h = harness(t, { recorded: () => {
+      calls++;
+      if (kind === 'throw') throw Error('synthetic display failure');
+      if (kind === 'reject') return Promise.reject(Error('synthetic async display failure'));
+      if (kind === 'thenable-throw') return { get then() { throw Error('synthetic thenable failure'); } };
+      return new Promise(() => {});
+    } });
+    const writes = recordWrites(h.storage, [OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY]);
+    assert.equal(await h.execute(), true);
+    writes.restore();
+    assert.equal(calls, 1); assert.equal(h.issuedIds(), 1);
+    assert.equal(h.posts().length, 1);
+    const body = JSON.parse(h.posts()[0].body);
+    assert.equal(h.ledger.get(body.operation_id).operation_id, body.operation_id);
+    const state = h.client.status();
+    assert.equal(state.phase, 'resolved'); assert.equal(state.receipt.operation_id, body.operation_id);
+    assert.equal(state.journal.kind, 'empty');
+    // Same journal/guard writes as an operation without a notification.
+    const plain = harness(t), plainWrites = recordWrites(plain.storage, [OPERATION_JOURNAL_KEY, OPERATION_JOURNAL_GUARD_KEY]);
+    assert.equal(await plain.execute(), true); plainWrites.restore();
+    assert.deepEqual(writes.calls, plainWrites.calls);
+    // Let any unhandled rejection surface (one macrotask, no real waiting).
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
   });
 }
