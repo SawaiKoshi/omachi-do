@@ -13,7 +13,8 @@ const immutable = value => {
 const signature = context => contractSignature({ reception: context.reception,
   metadata: Object.fromEntries(Object.entries(context.metadata).filter(([k]) => k !== 'view_version')) });
 
-export function createStaffOperations({ window: env, fetchImpl, security, now = Date.now, seatOnly = false, authFailure = () => {} }) {
+export function createStaffOperations({ window: env, fetchImpl, security, now = Date.now, seatOnly = false, authFailure = () => {},
+  recorded = () => {} }) {
   let journal;
   try { journal = createOperationJournal({ storage: env.sessionStorage, now, seatOnly }); }
   catch { journal = createOperationJournal({ now, seatOnly }); }
@@ -138,6 +139,11 @@ export function createStaffOperations({ window: env, fetchImpl, security, now = 
         request: { operation_id, action: ticket.action, expected_revision: latest.reception.revision, write_epoch: latest.metadata.write_epoch } });
       if (!record) { phase = 'blocked'; return false; }
       received = null; resolved = null; lookupVersion = version;
+      // Display-only notification: the new ID is persisted and verified, the
+      // POST is not yet sent. It is never awaited (a returned promise cannot
+      // delay or reorder the POST) and a throw or rejection is swallowed, so
+      // it cannot change the fixed request, the journal, the guard or the ID.
+      try { Promise.resolve(recorded()).catch(() => {}); } catch { /* Notification cannot alter the operation. */ }
       return await transmit(record, version, latest.reception);
     } catch (error) { return currentAuth(version) ? unknown(error) : false; }
     finally { busy = false; }

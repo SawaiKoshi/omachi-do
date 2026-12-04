@@ -3249,6 +3249,8 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
       } else assert.ok(h.storage.getItem(OPERATION_JOURNAL_KEY));
     }
     if (stage === 'unknown') assert.match(h.el('call-status-message').textContent, /結果不明/);
+    // #16: A's confirmed result is rendered as soon as its list refresh starts.
+    else if (stage === 'refresh') assert.equal(h.el('call-status-message').textContent, '操作結果は確定しました。最新一覧を確認しています。');
     else assert.ok(h.el('call-status-message').textContent.includes(`${rowA.display_number}の${word[actionA]}を処理中です`));
     // A's operation ID comes from its recovery journal; the context stage has none
     // yet and the refresh stage has already resolved it.
@@ -3268,16 +3270,15 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     };
 
     assert.equal(await attemptMenu(), itemB);
-    // While A's POST is in flight the ID appears only at the next render, so
-    // before B is tried the display may still be blank, but never another ID.
-    // In every other stage it must already be exact.
-    assert.ok((stage === 'post' ? ['', shownId] : [shownId]).includes(h.el('call-operation-id').textContent),
-      'only A\'s operation ID can be displayed');
+    // #16: A's display is exact BEFORE B is tried (the ID is rendered when A's
+    // journal is recorded, before its POST), so the checks after B's rejected
+    // clicks do not depend on whether a rejected click re-renders.
+    assert.equal(h.el('call-operation-id').textContent, shownId, 'only A\'s operation ID is displayed');
+    assert.equal(h.el('call-status-message').textContent, message);
     await Promise.all([staleB.emit('click'), staleB.emit('click')]); await settle();
     assert.equal(h.doc.activeElement, rowTrigger(itemB), 'the kept B button passed its row checks and reached execute');
-    // Depends on the current render timing: the rejected B click re-renders via
-    // run()'s early render(), which is what shows A's ID in the 'post' stage.
     assert.equal(h.el('call-operation-id').textContent, shownId);
+    assert.equal(h.el('call-status-message').textContent, message);
     await h.tick(5000);
     const listReads = () => h.requests.slice(since).filter(r => r.url.startsWith('/staff/receptions?')).length;
     // staff.mjs stops polling while a list refresh is in flight (abortReads clears
@@ -3295,10 +3296,7 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     assert.deepEqual(writes.calls, [], 'B left A\'s journal and guard untouched (no rewrite, no write-and-restore)');
     writes.restore();
     assert.equal(h.el('call-operation-id').textContent, shownId);
-    // In the 'refresh' stage A's own "confirmed, list unverified" message was set
-    // without a render; the rejected B click renders it (current render timing).
-    assert.equal(h.el('call-status-message').textContent, stage === 'refresh'
-      ? '操作結果は確定していますが、最新一覧は未確認です。操作をやり直さず「最新情報を取得」で確認してください。' : message);
+    assert.equal(h.el('call-status-message').textContent, message);
     assert.deepEqual(h.rows[1], originalB);
 
     if (stage === 'context') gate.resolve(response({ metadata: metadata(), reception: { ...rowA } }));
@@ -3339,6 +3337,138 @@ for (const [port, stage] of [[8445, 'context'], [8445, 'post'], [8445, 'unknown'
     assert.match(h.el('call-success-message').textContent, new RegExp(`${word[actionB]}成功.*最新一覧`));
     h.controller.stop();
   });
+}
+
+// #16: display timing. The operation ID is rendered once A's journal record is
+// persisted, before its POST leaves, and a confirmed (non-rejected) result says
+// the latest list is being checked while its list refresh runs.
+const CHECKING_LIST = '操作結果は確定しました。最新一覧を確認しています。';
+const UNVERIFIED_LIST = '操作結果は確定していますが、最新一覧は未確認です。操作をやり直さず「最新情報を取得」で確認してください。';
+for (const seatLab of [false, true]) {
+  const port = seatLab ? 8446 : 8445, done = seatLab ? '案内完了' : '呼出';
+  test(`${port} the operation ID is displayed before its POST is sent`, async () => {
+    const seen = [];
+    const h = operationHarness({ seatLab, post: async body => {
+      seen.push({ body: body.operation_id, journal: JSON.parse(h.storage.getItem(OPERATION_JOURNAL_KEY)).operation_id,
+        shown: h.el('call-operation-id').textContent, message: h.el('call-status-message').textContent,
+        hidden: h.el('call-status-view').hidden, posts: h.posts().length });
+      return undefined;
+    } });
+    let issued = 0; h.env.crypto.randomUUID = () => { issued++; return randomUUID(); };
+    await h.start(); await h.openMenu(); await h.chooseAction(); await settle();
+    assert.equal(seen.length, 1); assert.equal(issued, 1); assert.equal(h.posts().length, 1);
+    assert.equal(seen[0].posts, 1, 'observed while the only POST is being sent');
+    assert.equal(seen[0].journal, seen[0].body);
+    assert.equal(seen[0].shown, `操作ID：${seen[0].body}`, 'the persisted ID is on screen before the POST is answered');
+    assert.ok(seen[0].message.includes(`${h.rows[0].display_number}の${done}を処理中です`));
+    assert.equal(seen[0].hidden, false);
+    assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), null);
+    assert.equal(h.el('call-operation-id').textContent, '');
+    assert.match(h.el('call-success-message').textContent, new RegExp(`${done}成功.*最新一覧`));
+    h.controller.stop();
+  });
+
+  test(`${port} a confirmed result says the latest list is being checked until the list verifies it`, async () => {
+    const gate = deferred(); let posted = false, held = false;
+    const h = operationHarness({ seatLab,
+      post: async () => { posted = true; return undefined; },
+      fetch: async url => {
+        if (held || !posted || !url.startsWith('/staff/receptions?')) return undefined;
+        held = true; await gate.promise; return undefined;
+      } });
+    await h.start(); await h.openMenu(); const sending = h.chooseAction(); await settle();
+    for (let i = 0; !held && i < 20; i++) await settle();
+    assert.equal(held, true); assert.equal(h.posts().length, 1);
+    assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), null, 'the result is confirmed before the list is re-read');
+    assert.equal(h.el('call-status-message').textContent, CHECKING_LIST);
+    assert.equal(h.el('call-status-view').hidden, false);
+    assert.equal(h.el('call-status-view').dataset.phase, 'review');
+    assert.equal(h.el('call-operation-id').textContent, '');
+    assert.equal(h.el('call-success-view').hidden, true);
+    gate.resolve(); await sending; await settle(); await settle();
+    assert.equal(h.el('call-status-message').textContent, '');
+    assert.equal(h.el('call-status-view').hidden, true);
+    assert.match(h.el('call-success-message').textContent, new RegExp(`${done}成功.*最新一覧`));
+    assert.equal(h.posts().length, 1);
+    h.controller.stop();
+  });
+
+  // Only a confirmed, non-rejected receipt may say "確定しました". A failed,
+  // unverifiable or superseded list refresh returns to the existing
+  // "list unverified" guidance; rejected and unknown results never claim it.
+  for (const outcome of ['failed', 'unverifiable', 'superseded', 'rejected', 'unknown']) {
+    test(`${port} ${outcome} list refresh after a POST never leaves a confirmed-and-checking message`, async () => {
+      const gate = deferred(), manualGate = deferred(), before = { ...reception(1) };
+      let posted = false, held = false, manualHeld = false;
+      const seen = [];
+      const h = operationHarness({ seatLab,
+        post: async (body, _request, rows, ledger, apply) => {
+          posted = true;
+          if (outcome === 'unknown') { apply(); throw Error('synthetic lost response'); }
+          if (outcome !== 'rejected') return undefined;
+          const receipt = { operation_id: body.operation_id, reception_id: rows[0].id, action: body.action,
+            recorded_at: '2026-11-01T18:10:00+09:00', resulting_revision: 0, reception: null,
+            outcome: 'rejected', response_status: 409, error: { code: 'revision_conflict', detail: 'synthetic conflict' } };
+          ledger.set(body.operation_id, receipt); return response(receipt, 409);
+        },
+        fetch: async url => {
+          if (!posted || !url.startsWith('/staff/receptions?')) return undefined;
+          seen.push(h.el('call-status-message').textContent);
+          const view = new URL(url, 'https://staff.localhost').searchParams.get('view');
+          if (outcome === 'failed' && !held) { held = true; return response({}, 503); }
+          if (outcome === 'unverifiable' && seen.length <= 2) return response(listing(view === 'active' ? [before] : [], view));
+          if (outcome === 'superseded' && !held) { held = true; await gate.promise; }
+          else if (outcome === 'superseded' && !manualHeld) { manualHeld = true; await manualGate.promise; }
+          return undefined;
+        } });
+      await h.start(); await h.openMenu(); const sending = h.chooseAction(); await settle();
+      for (let i = 0; outcome === 'superseded' && !held && i < 20; i++) await settle();
+      if (outcome === 'superseded') {
+        assert.equal(held, true); assert.equal(h.el('call-status-message').textContent, CHECKING_LIST);
+        // A manual refresh supersedes A's own list refresh, which then returns
+        // false while the manual refresh is still held.
+        const manual = h.controller.refresh();
+        await sending; await settle(); await settle();
+        assert.equal(manualHeld, true);
+        assert.equal(h.el('call-status-message').textContent, UNVERIFIED_LIST);
+        assert.equal(h.el('call-status-view').hidden, false); assert.equal(h.el('call-success-view').hidden, true);
+        assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), null);
+        gate.resolve(); manualGate.resolve(); await manual; await settle();
+        // The newer verified list settles A once, without another POST.
+        assert.match(h.el('call-success-message').textContent, new RegExp(`${done}成功.*最新一覧`));
+        assert.equal(h.posts().length, 1);
+        h.controller.stop();
+        return;
+      }
+      await sending; await settle(); await settle();
+      assert.equal(h.posts().length, 1);
+      const shown = h.el('call-status-message').textContent;
+      assert.notEqual(shown, CHECKING_LIST);
+      assert.equal(h.el('call-success-view').hidden, true);
+      if (outcome === 'rejected') {
+        assert.match(shown, /拒否・競合/);
+        assert.ok(seen.length > 0 && seen.every(value => value !== CHECKING_LIST), 'a rejection never says the result is confirmed and checking');
+      } else if (outcome === 'unknown') {
+        assert.match(shown, /結果不明/);
+        assert.ok(h.storage.getItem(OPERATION_JOURNAL_KEY));
+        await h.tick(5000);
+        assert.ok(seen.length > 0 && seen.every(value => value !== CHECKING_LIST), 'an unknown result never says the result is confirmed');
+        assert.match(h.el('call-status-message').textContent, /結果不明/);
+      } else {
+        assert.equal(seen[0], CHECKING_LIST, 'the confirmed result was shown while its list was re-read');
+        assert.equal(h.storage.getItem(OPERATION_JOURNAL_KEY), null);
+        // staff.mjs suspends the adapter when a list read fails, which keeps its own unverified wording.
+        if (outcome === 'failed') assert.match(shown, /最新一覧は未確認です。.*最新情報を取得/);
+        else assert.equal(shown, UNVERIFIED_LIST);
+        assert.equal(h.el('call-status-view').hidden, false);
+        // The next verified list still settles A once, without another POST.
+        await h.tick(5000); await settle();
+        assert.match(h.el('call-success-message').textContent, new RegExp(`${done}成功.*最新一覧`));
+        assert.equal(h.posts().length, 1);
+      }
+      h.controller.stop();
+    });
+  }
 }
 
 test('8444 a restored capability does not revive the earlier selected call', async () => {

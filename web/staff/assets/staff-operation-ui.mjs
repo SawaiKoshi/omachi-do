@@ -4,6 +4,9 @@ import { createStaffOperations } from './staff-operations.mjs';
 import { canApplyOperation, operationLabMetadata } from './staff-operation-contract.mjs';
 
 const ACTIONS = { call: '呼出', absent: '不在', seat: '案内完了' };
+const CHECKING_LIST = '操作結果は確定しました。最新一覧を確認しています。';
+const UNVERIFIED_LIST = '操作結果は確定していますが、最新一覧は未確認です。操作をやり直さず「最新情報を取得」で確認してください。';
+const REJECTED = '保存結果：操作は拒否・競合しました。最新状態を確認し、必要なら改めて選び直してください。';
 
 export function createStaffOperationUI({ document: doc, window: env, fetchImpl, now, seatOnly = false, security,
   refresh, authFailure, rowSignature, metadataSignature }) {
@@ -32,7 +35,9 @@ export function createStaffOperationUI({ document: doc, window: env, fetchImpl, 
   }, authFailure: () => {
     closeDisplay();
     if (active()) authFailure();
-  } });
+  },
+  // Show the persisted operation ID before the POST is sent (#16).
+  recorded: () => render() });
   const current = version => active() && !engine.status().authExpired && security().version === version;
 
   function clearSuccess() {
@@ -144,9 +149,13 @@ export function createStaffOperationUI({ document: doc, window: env, fetchImpl, 
       }
       settled = { receipt: state.receipt, current: state.current };
       phase = state.receipt.outcome === 'rejected' ? 'rejected' : 'review';
-      message = state.receipt.outcome === 'rejected' ? '保存結果：操作は拒否・競合しました。最新状態を確認し、必要なら改めて選び直してください。'
-        : '操作結果は確定していますが、最新一覧は未確認です。操作をやり直さず「最新情報を取得」で確認してください。';
+      // A confirmed (non-rejected) receipt says so while the list is re-read.
+      message = state.receipt.outcome === 'rejected' ? REJECTED : CHECKING_LIST;
+      render();
       const refreshed = await refresh();
+      // Failed, superseded or unverifiable re-reads fall back to the existing
+      // "list unverified" guidance; only finishList() may report success.
+      if (message === CHECKING_LIST) message = UNVERIFIED_LIST;
       if (!current(auth)) return false;
       if (refreshed) finishList();
       return true;
