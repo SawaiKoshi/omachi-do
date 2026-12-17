@@ -14,6 +14,9 @@ const SHEETS = [
 ];
 const LAB_LABELS = { call: "呼出", "call,absent": "呼出・不在", seat: "案内完了" };
 const ACTION_LABELS = { call: "呼出", absent: "不在", return: "復帰", seat: "案内完了", cancel: "受付取消", seating_correction: "誤案内訂正" };
+// Left swipe (#25): one 96px button per executable action; thresholds in CSS px and ms.
+const SWIPE_ACTION_WIDTH = 96, SWIPE_SLOP = 10, SWIPE_LONG_PRESS = 1200, SWIPE_OVERSHOOT = 32;
+const SWIPE_SAMPLE_MS = 80, SWIPE_FLICK_SPEED = .35, SWIPE_FLICK_DISTANCE = 24, CLICK_SUPPRESS_MS = 500;
 const LABELS = { waiting: "待機中", called: "呼出中", absent: "不在", seated: "案内済み", cancelled: "取消済み" };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
@@ -91,7 +94,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   let authVersion = 0, refreshVersion = 0, detailVersion = 0;
   let pollTimer = null, expiryTimer = null;
   let displayedVersion = null, displayedMetadata = null, detailTarget = null;
-  let selectedTab = "active", menuEntry = null, gesture = null;
+  let selectedTab = "active", menuEntry = null, gesture = null, swipeEntry = null;
   let detailReturnTarget = null;
   let callUI = null, enabledActions = null, uiKind = null;
   let suppressClickUntil = 0;
@@ -114,7 +117,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
 
   function closeMenu({ restoreFocus = false } = {}) {
     const previous = menuEntry;
-    menuEntry = null; gesture = null;
+    menuEntry = null;
     if (previous) {
       previous.trigger.setAttribute("aria-expanded", "false");
       previous.item.dataset.menuOpen = "false";
@@ -123,6 +126,43 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     text("row-menu-title", "受付メニュー"); text("row-menu-status", "");
     get("row-menu-items")?.replaceChildren();
     if (restoreFocus && previous && canBrowse() && rowNodes.get(previous.key) === previous) previous.trigger.focus();
+  }
+
+  // Return one row to its closed position and remove its action area, so a
+  // hidden button can never stay focusable or clickable.
+  function collapseRow(entry) {
+    delete entry.item.dataset.swipe;
+    for (const name of ["--row-offset", "--row-actions-width", "--row-actions-right"]) entry.item.style.removeProperty(name);
+    const focused = entry.actions?.contains(doc.activeElement);
+    entry.actions?.parentElement?.removeChild(entry.actions);
+    entry.actions = null; entry.swipeActions = null;
+    return focused;
+  }
+
+  // Cancels any gesture as well: a dragged row has no committed state to keep.
+  function closeRowActions({ restoreFocus = false } = {}) {
+    const previous = swipeEntry;
+    if (gesture?.state === "dragging") suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    gesture = null; swipeEntry = null;
+    if (!previous) return;
+    const focused = collapseRow(previous);
+    if ((restoreFocus || focused) && canBrowse() && rowNodes.get(previous.key) === previous) previous.trigger.focus({ preventScroll: true });
+  }
+
+  function closeInteractions() { closeMenu(); closeRowActions(); }
+
+  // The "⋯" menu lists every known server action; executableActions is the
+  // subset this origin may start now. Both the menu and the swipe use them.
+  function menuActions(row) {
+    const actions = Array.isArray(row.allowed_actions)
+      ? [...new Set(row.allowed_actions)].filter(action => typeof action === "string" && Object.hasOwn(ACTION_LABELS, action)) : [];
+    return enabledActions === "seat" ? actions.filter(action => action === "seat" && canApplyOperation(action, row)) : actions;
+  }
+
+  function executableActions(row) {
+    if (!enabledActions || !callUI) return [];
+    const enabled = enabledActions.split(",");
+    return menuActions(row).filter(action => enabled.includes(action) && callUI.canStart(row, action));
   }
 
   function applyTabs() {
@@ -136,7 +176,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   function selectTab(view, { focus = false } = {}) {
     const sheet = SHEETS.find(item => item.key === view);
     if (!canBrowse() || !sheet) return false;
-    closeMenu(); closeDetail();
+    closeInteractions(); closeDetail();
     const scroll = get("reception-scroll");
     if (scroll) scrollPositions[selectedTab] = scroll.scrollTop;
     selectedTab = view; applyTabs();
@@ -147,18 +187,15 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
 
   function openMenu(entry) {
     if (!canBrowse() || entry.view !== selectedTab || rowNodes.get(entry.key) !== entry) return false;
-    closeMenu(); closeDetail();
+    closeInteractions(); closeDetail();
     menuEntry = entry;
     entry.trigger.setAttribute("aria-expanded", "true"); entry.item.dataset.menuOpen = "true";
     text("row-menu-title", `${numberText(entry.row.display_number)}のメニュー`);
     text("row-menu-status", `現在状態：${LABELS[entry.row.status]} · 大人 ${entry.row.adults}名 · 子供 ${entry.row.children}名`);
-    const actions = Array.isArray(entry.row.allowed_actions)
-      ? [...new Set(entry.row.allowed_actions)].filter(action => typeof action === "string" && Object.hasOwn(ACTION_LABELS, action)) : [];
-    const menuActions = enabledActions === "seat"
-      ? actions.filter(action => action === "seat" && canApplyOperation(action, entry.row)) : actions;
-    get("row-menu-items").replaceChildren(...(menuActions.length ? menuActions.map(action => {
+    const listed = menuActions(entry.row), executable = executableActions(entry.row);
+    get("row-menu-items").replaceChildren(...(listed.length ? listed.map(action => {
       const item = element("li");
-      if (enabledActions?.split(",").includes(action) && callUI?.canStart(entry.row, action)) {
+      if (executable.includes(action)) {
         const button = element("button", ACTION_LABELS[action], "primary"); button.type = "button";
         button.setAttribute("aria-describedby", "row-menu-title row-menu-status row-menu-note");
         button.addEventListener("click", () => {
@@ -176,35 +213,141 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     return true;
   }
 
-  function trackMove(event) {
-    if (!gesture || gesture.pointerId !== event.pointerId) return;
-    const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
-    gesture.dx = dx;
-    gesture.maxY = Math.max(gesture.maxY, Math.abs(dy));
-    gesture.moved = gesture.moved || Math.hypot(dx, dy) >= 12;
-    if (dx < -12 || gesture.maxY > 20 || Math.abs(dy) >= 12 && Math.abs(dy) > Math.abs(dx) * .6) gesture.cancelled = true;
+  function swipeable(entry) {
+    return canBrowse() && entry.view === selectedTab && rowNodes.get(entry.key) === entry;
+  }
+
+  // Buttons exist only while a row is dragged or open. Pressing one is the
+  // only way to start an operation, through the same callUI.execute as "⋯".
+  function renderRowActions(entry, actions) {
+    const group = element("div", undefined, "row-actions");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", `${numberText(entry.row.display_number)}の操作`);
+    const ticket = /^\d{8}-(\d+)$/.exec(entry.row.display_number);
+    for (const action of actions) {
+      const button = element("button", undefined, "row-action");
+      button.type = "button"; button.dataset.action = action;
+      button.setAttribute("aria-label", `${numberText(entry.row.display_number)}の${ACTION_LABELS[action]}`);
+      button.append(element("span", ACTION_LABELS[action], "row-action-label"),
+        element("span", ticket ? `${ticket[1]}番` : entry.row.display_number, "row-action-number"));
+      button.addEventListener("click", () => {
+        if (swipeEntry !== entry || entry.actions !== group || entry.item.dataset.swipe !== "open" || !swipeable(entry)) return;
+        closeRowActions(); entry.trigger.focus({ preventScroll: true });
+        void callUI.execute(entry.row, action);
+      });
+      group.append(button);
+    }
+    return group;
+  }
+
+  // Phone widths scroll horizontally: anchor the buttons to the visible right edge.
+  function visibleRightInset(entry) {
+    const scroll = get("reception-scroll");
+    const inset = entry.item.clientWidth - ((scroll?.scrollLeft ?? 0) + (scroll?.clientWidth ?? 0));
+    return Number.isFinite(inset) && scroll?.clientWidth > 0 ? Math.max(0, inset) : 0;
+  }
+
+  function startDrag(entry, actions) {
+    if (swipeEntry && swipeEntry !== entry) collapseRow(swipeEntry);
+    closeMenu();
+    swipeEntry = entry;
+    if (!entry.actions) {
+      entry.swipeActions = actions; entry.actions = renderRowActions(entry, actions);
+      entry.item.style.setProperty("--row-actions-width", `${actions.length * SWIPE_ACTION_WIDTH}px`);
+      entry.item.style.setProperty("--row-actions-right", `${visibleRightInset(entry)}px`);
+      entry.item.append(entry.actions);
+    }
+    entry.actions.inert = true;
+    entry.item.dataset.swipe = "dragging";
+    try { entry.item.setPointerCapture?.(gesture.pointerId); } catch { /* capture is optional */ }
+  }
+
+  function settleOpen(entry) {
+    swipeEntry = entry;
+    entry.item.dataset.swipe = "open";
+    entry.item.style.removeProperty("--row-offset");
+    entry.actions.inert = false;
+  }
+
+  // Applies a pointer position to the current gesture. Returns false once the
+  // gesture is abandoned (vertical, rightward on a closed row, long press, no action).
+  function trackGesture(event) {
+    const current = gesture, entry = current.entry;
+    const dx = event.clientX - current.x, dy = event.clientY - current.y;
+    if (current.state === "pending") {
+      if (Math.abs(dx) < SWIPE_SLOP && Math.abs(dy) < SWIPE_SLOP) return true;
+      if (now() - current.startedAt >= SWIPE_LONG_PRESS
+          || Math.abs(dy) >= SWIPE_SLOP && Math.abs(dy) > Math.abs(dx) / 1.5) { gesture = null; return false; }
+      if (Math.abs(dx) < SWIPE_SLOP || Math.abs(dx) < Math.abs(dy) * 1.5) return true;
+      if (!current.open) {
+        const actions = dx < 0 && swipeable(entry) ? executableActions(entry.row) : [];
+        if (!actions.length) { gesture = null; return false; }
+        startDrag(entry, actions);
+      } else if (swipeable(entry)) startDrag(entry, entry.swipeActions);
+      else { closeRowActions(); return false; }
+      current.state = "dragging"; current.width = entry.swipeActions.length * SWIPE_ACTION_WIDTH;
+    }
+    // No time limit once dragging. Rightward stops at closed; leftward resists past the buttons.
+    let offset = Math.min(0, current.base + dx);
+    if (offset < -current.width) offset = Math.max(-(current.width + SWIPE_OVERSHOOT), -current.width + (offset + current.width) * .25);
+    current.offset = offset; current.dx = dx;
+    const time = now();
+    current.samples = [...current.samples.filter(sample => time - sample.time <= SWIPE_SAMPLE_MS), { time, x: event.clientX }];
+    entry.item.style.setProperty("--row-offset", `${offset}px`);
+    return true;
+  }
+
+  function finishGesture(event) {
+    const completed = gesture, entry = completed.entry;
+    if (!trackGesture(event)) return;
+    gesture = null;
+    if (completed.state === "pending") {
+      // A tap on the open row's own surface closes it instead of opening details.
+      if (completed.open) { closeRowActions(); suppressClickUntil = now() + CLICK_SUPPRESS_MS; }
+      return;
+    }
+    suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    const first = completed.samples[0], last = completed.samples.at(-1), elapsed = last.time - first.time;
+    const velocity = elapsed > 0 ? (last.x - first.x) / elapsed : 0;
+    const open = completed.open
+      ? !(completed.offset >= -.6 * completed.width || velocity >= SWIPE_FLICK_SPEED && completed.dx >= SWIPE_FLICK_DISTANCE)
+      : completed.offset <= -.4 * completed.width || velocity <= -SWIPE_FLICK_SPEED && completed.dx <= -SWIPE_FLICK_DISTANCE;
+    // Re-check just before showing buttons: an operation may have started meanwhile.
+    const actions = open && swipeable(entry) ? executableActions(entry.row) : [];
+    if (actions.length && actions.join() === entry.swipeActions?.join()) settleOpen(entry);
+    else closeRowActions();
+  }
+
+  // pointercancel, lost capture or leaving mid-gesture restore the state before the gesture.
+  function abandonGesture() {
+    const abandoned = gesture; gesture = null;
+    if (abandoned?.state !== "dragging") return;
+    suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    if (abandoned.open && swipeEntry === abandoned.entry && swipeable(abandoned.entry)) settleOpen(abandoned.entry);
+    else if (swipeEntry === abandoned.entry) closeRowActions();
   }
 
   function bindRowGestures(entry) {
     entry.item.addEventListener("pointerdown", event => {
-      if (!canBrowse() || entry.view !== selectedTab || !["touch", "pen"].includes(event.pointerType)
+      if (!swipeable(entry) || !["touch", "pen"].includes(event.pointerType)
           || event.isPrimary === false || event.button !== 0 || !Number.isInteger(event.pointerId)
-          || pointers.size > 1 || entry.trigger.contains(event.target)) return;
-      gesture = { entry, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
-        startedAt: now(), dx: 0, maxY: 0, moved: false, cancelled: false };
+          || pointers.size > 1 || entry.trigger.contains(event.target) || entry.actions?.contains(event.target)) return;
+      const open = swipeEntry === entry && entry.item.dataset.swipe === "open";
+      gesture = { entry, pointerId: event.pointerId, x: event.clientX, y: event.clientY, startedAt: now(),
+        state: "pending", open, base: open ? -entry.swipeActions.length * SWIPE_ACTION_WIDTH : 0, width: 0, offset: 0, dx: 0, samples: [] };
     });
-    entry.item.addEventListener("pointermove", trackMove);
+    entry.item.addEventListener("pointermove", event => {
+      if (gesture?.entry === entry && gesture.pointerId === event.pointerId) trackGesture(event);
+    });
     entry.item.addEventListener("pointerup", event => {
-      if (!gesture || gesture.entry !== entry || gesture.pointerId !== event.pointerId) return;
-      trackMove(event);
-      const completed = gesture; gesture = null;
-      if (completed.moved) suppressClickUntil = now() + 500;
-      if (!completed.cancelled && completed.dx >= 72 && completed.dx >= completed.maxY * 3
-          && now() - completed.startedAt <= 1200 && canBrowse()) openMenu(entry);
+      if (gesture?.entry === entry && gesture.pointerId === event.pointerId) finishGesture(event);
     });
+    // After pointerup has settled the row, a late lostpointercapture finds no gesture and changes nothing.
+    // Capturing on the row moves touch's implicit capture off a child; only the row's own loss counts.
     for (const type of ["pointercancel", "lostpointercapture", "pointerleave"]) {
-      entry.item.addEventListener(type, () => {
-        if (gesture?.entry === entry) { if (gesture.moved) suppressClickUntil = now() + 500; gesture = null; }
+      entry.item.addEventListener(type, event => {
+        if (type !== "pointercancel" && event.target !== entry.item) return;
+        if (gesture?.entry === entry && gesture.pointerId === event.pointerId) abandonGesture();
       });
     }
   }
@@ -222,7 +365,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   function clearData() {
     enabledActions = null;
     callUI?.suspend();
-    closeMenu(); pointers.clear(); rowNodes.clear(); selectedTab = "active"; applyTabs();
+    closeInteractions(); pointers.clear(); rowNodes.clear(); selectedTab = "active"; applyTabs();
     if (get("reception-scroll")) get("reception-scroll").scrollTop = 0;
     displayedVersion = null; displayedMetadata = null;
     for (const { key, prefix } of SHEETS) {
@@ -237,7 +380,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   }
 
   function abortReads({ preserveInteraction = false } = {}) {
-    if (!preserveInteraction) { closeMenu(); pointers.clear(); }
+    if (!preserveInteraction) { closeInteractions(); pointers.clear(); }
     refreshVersion += 1;
     if (!preserveInteraction) detailVersion += 1;
     for (const [controller, purpose] of controllers) {
@@ -277,7 +420,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
       if (proof && !operationLabResponse(response, proof.actions)) {
         proof.verified = false;
         if (enabledActions) {
-          enabledActions = null; closeMenu(); callUI?.suspend();
+          enabledActions = null; closeInteractions(); callUI?.suspend();
         }
       }
       if ([401, 403].includes(response.status)) {
@@ -392,15 +535,18 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
       trigger.type = "button";
       trigger.setAttribute("aria-label", `${numberText(row.display_number)}の受付メニュー`);
       trigger.setAttribute("aria-expanded", "false"); trigger.setAttribute("aria-controls", "row-menu");
-      const entry = { key, view, row, signature, item, button, trigger };
+      // The five cells move together on .row-surface; .row-actions is added beside it only while swiped.
+      const surface = element("div", undefined, "row-surface");
+      const entry = { key, view, row, signature, item, surface, button, trigger, actions: null, swipeActions: null };
       rowNodes.set(entry.key, entry);
       trigger.addEventListener("click", () => {
         if (menuEntry === entry) closeMenu({ restoreFocus: true }); else openMenu(entry);
       });
       bindRowGestures(entry);
-      item.append(button, time,
+      surface.append(button, time,
         element("span", `大人 ${row.adults}名 · 子供 ${row.children}名`, "row-party"),
         element("span", LABELS[row.status], `status-label ${row.status}`), trigger);
+      item.append(surface);
       list.insertBefore(item, list.children[index] ?? null);
       if (previous) list.removeChild(previous.item);
     });
@@ -445,7 +591,8 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
       const focusedRow = [...rowNodes.values()].find(entry => entry.item.contains(doc.activeElement));
       const restoreRowFocus = focusedRow && !unchanged(focusedRow)
         ? { key: focusedRow.key, part: focusedRow.trigger.contains(doc.activeElement) ? "trigger" : "button" } : null;
-      if ((menuEntry && !unchanged(menuEntry)) || (gesture && !unchanged(gesture.entry))) closeMenu();
+      if ((menuEntry && !unchanged(menuEntry)) || (gesture && !unchanged(gesture.entry))
+          || (swipeEntry && !unchanged(swipeEntry))) closeInteractions();
       if (detailTarget && !unchanged(detailTarget)) closeDetail();
       const scroll = get("reception-scroll"), top = scroll?.scrollTop, left = scroll?.scrollLeft;
       for (const { sheet, rows } of sheets) {
@@ -480,15 +627,18 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
           authFailure: () => { lockData("認証を確認できません。未確定操作は保持しています。再ログインしてください。", { expired: true }); env.location.replace("/staff/login"); },
           validRow, validMetadata, rowSignature, metadataSignature });
         callUI.update({ metadata: active.metadata, rows: [...active.rows, ...recent.rows] });
+        // The same row stays open only while it offers exactly the same buttons.
+        if (swipeEntry && executableActions(swipeEntry.row).join() !== swipeEntry.swipeActions.join()) closeRowActions();
         text("staff-access-label", `共有認証・合成${mode.replace(",", "／")}限定`);
-        text("staff-list-help", `番号で詳細を表示 · 右スワイプ／「⋯」から${LAB_LABELS[mode]}（合成データ限定）`);
+        text("staff-list-help", `番号で詳細を表示 · 左スワイプ／「⋯」から${LAB_LABELS[mode]}（合成データ限定）`);
         text("staff-footer", `開発用合成データ · ${LAB_LABELS[mode]}のみ`);
       } else {
         if (enabledActions) closeMenu();
+        closeRowActions();
         enabledActions = null;
         callUI?.suspend();
         text("staff-access-label", "共有認証・閲覧のみ");
-        text("staff-list-help", "番号で詳細を表示 · 右スワイプ／「⋯」で閲覧専用メニュー");
+        text("staff-list-help", "番号で詳細を表示 · 「⋯」で閲覧専用メニュー");
         text("staff-footer", "閲覧専用 · 状態変更・訂正・通知は未接続です。");
       }
       for (const { prefix } of SHEETS) disabled(`${prefix}-tab`, false);
@@ -519,7 +669,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
 
   async function openDetail(id) {
     if (!authenticated || paused || logoutPending || !UUID.test(id) || displayedVersion === null) return false;
-    closeMenu(); closeDetail();
+    closeInteractions(); closeDetail();
     detailReturnTarget = rowNodes.get(`${selectedTab}:${id}`)?.button ?? null;
     const version = detailVersion, authentication = authVersion, listVersion = displayedVersion;
     const current = () => started && !paused && !logoutPending && authenticated && version === detailVersion && authentication === authVersion;
@@ -682,19 +832,29 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   function keyDown(event) {
     if (event.key !== "Escape") return;
     if (menuEntry) { event.preventDefault(); closeMenu({ restoreFocus: true }); }
+    else if (swipeEntry) { event.preventDefault(); closeRowActions({ restoreFocus: true }); }
     else if (get("detail-view") && !get("detail-view").hidden) { event.preventDefault(); closeDetail({ restoreFocus: true }); }
   }
   function pointerDown(event) {
+    // A new press is an independent tap: only clicks without their own
+    // pointerdown (the tail of a swipe) are suppressed, so a quick tap on a
+    // just-revealed button works at once.
+    suppressClickUntil = 0;
     if (["touch", "pen"].includes(event.pointerType)) {
       pointers.add(event.pointerId);
-      if (pointers.size > 1 || event.isPrimary === false) gesture = null;
+      if (pointers.size > 1 || event.isPrimary === false) abandonGesture();
     }
     if (menuEntry && !get("row-menu").contains(event.target) && !menuEntry.trigger.contains(event.target)) closeMenu();
+    // Touching outside the open row only closes it; its click must not reach what lay underneath.
+    if (swipeEntry && !swipeEntry.item.contains(event.target)) {
+      closeRowActions(); suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    }
   }
   function pointerEnd(event) {
     pointers.delete(event.pointerId);
     if (gesture && (event.type === "pointercancel" || !gesture.entry.item.contains(event.target))) {
-      suppressClickUntil = now() + 500; gesture = null;
+      if (gesture.state !== "dragging") suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+      abandonGesture();
     }
   }
   function suppressClick(event) {
@@ -704,8 +864,9 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   }
   function focusIn(event) {
     if (menuEntry && !get("row-menu").contains(event.target) && event.target !== menuEntry.trigger) closeMenu();
+    if (swipeEntry && !swipeEntry.item.contains(event.target)) closeRowActions();
   }
-  function listScroll() { closeMenu(); }
+  function listScroll() { closeInteractions(); }
   get("login-form")?.addEventListener("submit", submit);
   get("refresh-button")?.addEventListener("click", refreshClick);
   get("logout-button")?.addEventListener("click", logoutClick);
@@ -722,7 +883,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   doc.addEventListener("click", suppressClick, true); doc.addEventListener("focusin", focusIn);
   doc.addEventListener("visibilitychange", visibility);
   env.addEventListener("pagehide", pause); env.addEventListener("pageshow", resume);
-  env.addEventListener("blur", closeMenu);
+  env.addEventListener("blur", closeInteractions);
 
   function stop() {
     started = false; authVersion += 1; authenticated = false; csrf = ""; logoutCsrf = "";
@@ -744,7 +905,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     doc.removeEventListener("click", suppressClick, true); doc.removeEventListener("focusin", focusIn);
     doc.removeEventListener("visibilitychange", visibility);
     env.removeEventListener("pagehide", pause); env.removeEventListener("pageshow", resume);
-    env.removeEventListener("blur", closeMenu);
+    env.removeEventListener("blur", closeInteractions);
   }
   return { start, stop, refresh, login, logout, openDetail, closeDetail, selectTab };
 }
