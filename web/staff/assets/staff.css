@@ -85,11 +85,32 @@ body[data-staff-page="receptions"] .summary { display: grid; grid-template-colum
 body[data-staff-page="receptions"] .reception-panel { margin: 0; padding: 0; }
 .list-caption { position: sticky; top: 0; z-index: 1; height: 32px; display: flex; align-items: center; padding: 4px 12px; margin: 0; font-size: .85rem; background: #eef3f1; }
 .list-caption .order-note { margin-left: 10px; }
-.list-columns, body[data-staff-page="receptions"] .reception-row { display: grid; grid-template-columns: minmax(160px, 1.3fr) minmax(155px, 1.1fr) minmax(140px, 1fr) 86px 52px; column-gap: 12px; align-items: center; }
+.list-columns, body[data-staff-page="receptions"] .row-surface { display: grid; grid-template-columns: minmax(160px, 1.3fr) minmax(155px, 1.1fr) minmax(140px, 1fr) 86px 52px; column-gap: 12px; align-items: center; }
 .list-columns { position: sticky; top: 32px; z-index: 1; min-height: 28px; padding: 4px 12px; font-size: .72rem; color: var(--muted); background: #f8faf9; border-bottom: 1px solid var(--line); }
 body[data-staff-page="receptions"] .reception-list { margin: 0; padding: 0; }
-body[data-staff-page="receptions"] .reception-row { min-height: 60px; padding: 3px 12px; gap: 0 12px; border-top: 0; border-bottom: 1px solid var(--line); touch-action: pan-y pinch-zoom; }
-.reception-row[data-menu-open="true"] { background: #eaf4f0; box-shadow: inset 4px 0 var(--accent); }
+/* #25: the five cells sit on .row-surface, which follows a left swipe and
+   uncovers .row-actions. Rows without an executable action never move. */
+body[data-staff-page="receptions"] .reception-row { display: block; position: relative; overflow: hidden; padding: 0; border-top: 0; border-bottom: 1px solid var(--line); background: #eef3f1; touch-action: pan-y pinch-zoom; }
+body[data-staff-page="receptions"] .row-surface { position: relative; min-height: 60px; padding: 3px 12px; gap: 0 12px; background: var(--paper); transform: translateX(var(--row-offset, 0px)); transition: transform 200ms cubic-bezier(.2, .8, .2, 1); }
+.reception-row[data-swipe="dragging"] .row-surface { transition: none; will-change: transform; }
+/* On a horizontally scrolled phone the buttons sit at the visible right edge; the surface ends exactly at their left edge. */
+.reception-row[data-swipe] .row-surface { clip-path: inset(0 var(--row-actions-right, 0px) 0 0); }
+.reception-row[data-swipe="open"] .row-surface { transform: translateX(var(--row-offset, calc(-1 * var(--row-actions-width, 0px)))); }
+.reception-row[data-menu-open="true"] .row-surface { background: #eaf4f0; box-shadow: inset 4px 0 var(--accent); }
+/* Buttons slide in with the surface from the visible right edge (--row-actions-right on phones). */
+.row-actions { position: absolute; z-index: 1; inset-block: 0; right: var(--row-actions-right, 0px); width: var(--row-actions-width, 96px); display: flex; transform: translateX(max(0px, calc(var(--row-actions-width, 96px) + var(--row-offset, 0px)))); transition: transform 200ms cubic-bezier(.2, .8, .2, 1); }
+.reception-row[data-swipe="dragging"] .row-actions { transition: none; }
+.reception-row[data-swipe="open"] .row-actions { transform: translateX(max(0px, calc(var(--row-actions-width, 96px) + var(--row-offset, calc(-1 * var(--row-actions-width, 96px)))))); }
+body[data-staff-page="receptions"] .row-action { flex: 1; min-width: 96px; min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 4px 8px; border: 0; border-radius: 0; color: #fff; font-weight: 700; line-height: 1.25; }
+/* White text contrast: call 6.6:1, absent 7.3:1, seat 6.3:1 (WCAG AA 4.5:1 or more). */
+.row-action[data-action="call"] { background: #815409; }
+.row-action[data-action="absent"] { background: #4a5961; }
+.row-action[data-action="seat"] { background: var(--accent); }
+.row-action-number { font-size: .75rem; font-weight: 600; }
+.row-action:focus-visible { outline-offset: -4px; }
+@media (prefers-reduced-motion: reduce) {
+  body[data-staff-page="receptions"] .row-surface, body[data-staff-page="receptions"] .row-actions { transition: none; }
+}
 body[data-staff-page="receptions"] .ticket { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; min-width: 96px; padding: 1px 8px; line-height: 1.2; background: transparent; border-color: transparent; }
 .ticket-main { font-size: 1.18rem; font-weight: 750; }
 .ticket-date { font-size: .7rem; color: var(--muted); font-weight: 500; }
@@ -109,7 +130,7 @@ body[data-staff-page="receptions"] .row-party { white-space: nowrap; font-size: 
 body[data-staff-page="receptions"] .detail-panel { position: absolute; z-index: 4; inset: 4px; overflow: auto; padding: 16px; box-shadow: 0 8px 32px #18343d38; }
 body[data-staff-page="receptions"] footer { padding: 3px 12px; flex: 0 0 auto; font-size: .7rem; }
 @media (max-width: 900px) {
-  .list-columns, body[data-staff-page="receptions"] .reception-row { grid-template-columns: minmax(140px, 1.1fr) minmax(135px, 1fr) 126px 72px 48px; column-gap: 6px; }
+  .list-columns, body[data-staff-page="receptions"] .row-surface { grid-template-columns: minmax(140px, 1.1fr) minmax(135px, 1fr) 126px 72px 48px; column-gap: 6px; }
 }
 @media (max-width: 620px) {
   /* Keep one group per row; a narrow phone may scroll horizontally as well. */
