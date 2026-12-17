@@ -97,9 +97,17 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   let selectedTab = "active", menuEntry = null, gesture = null, swipeEntry = null;
   let detailReturnTarget = null;
   let callUI = null, enabledActions = null, uiKind = null;
-  let suppressClickUntil = 0;
+  // R1/R2: clicks are ignored per press, not for a time after any press. A press
+  // that swiped, moved without being a tap, or closed the open row from outside
+  // is spent: its click, up to 500ms after its own release, is ignored. A new
+  // press or another finger is never affected.
+  const spentPresses = new Map(); // pointerId -> release deadline (Infinity while still pressed)
+  let lastReleased = null;
   const pointers = new Set(), rowNodes = new Map(), scrollPositions = Object.fromEntries(SHEETS.map(sheet => [sheet.key, 0]));
   const controllers = new Map();
+  function spendPress(pointerId, pressed = pointers.has(pointerId)) {
+    if (Number.isInteger(pointerId)) spentPresses.set(pointerId, pressed ? Infinity : now() + CLICK_SUPPRESS_MS);
+  }
   const text = (id, value) => { if (get(id) && get(id).textContent !== value) get(id).textContent = value; };
   const hidden = (id, value) => { if (get(id) && get(id).hidden !== value) get(id).hidden = value; };
   const disabled = (id, value) => { if (get(id) && get(id).disabled !== value) get(id).disabled = value; };
@@ -131,6 +139,8 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   // Return one row to its closed position and remove its action area, so a
   // hidden button can never stay focusable or clickable.
   function collapseRow(entry) {
+    for (const control of entry.covered ?? []) control.inert = false;
+    entry.covered = [];
     delete entry.item.dataset.swipe;
     for (const name of ["--row-offset", "--row-actions-width", "--row-actions-right"]) entry.item.style.removeProperty(name);
     const focused = entry.actions?.contains(doc.activeElement);
@@ -142,7 +152,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   // Cancels any gesture as well: a dragged row has no committed state to keep.
   function closeRowActions({ restoreFocus = false } = {}) {
     const previous = swipeEntry;
-    if (gesture?.state === "dragging") suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    if (gesture?.moved) spendPress(gesture.pointerId);
     gesture = null; swipeEntry = null;
     if (!previous) return;
     const focused = collapseRow(previous);
@@ -252,9 +262,15 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     closeMenu();
     swipeEntry = entry;
     if (!entry.actions) {
+      const right = visibleRightInset(entry);
       entry.swipeActions = actions; entry.actions = renderRowActions(entry, actions);
       entry.item.style.setProperty("--row-actions-width", `${actions.length * SWIPE_ACTION_WIDTH}px`);
-      entry.item.style.setProperty("--row-actions-right", `${visibleRightInset(entry)}px`);
+      entry.item.style.setProperty("--row-actions-right", `${right}px`);
+      // R6: past the visible right edge the surface is clipped (CSS) under the
+      // buttons; its controls there must not take focus until the row closes.
+      entry.covered = right > 0 ? [entry.button, entry.trigger].filter(control => Number.isFinite(control.offsetLeft)
+        && Number.isFinite(control.offsetWidth) && control.offsetLeft + control.offsetWidth > entry.item.clientWidth - right) : [];
+      for (const control of entry.covered) control.inert = true;
       entry.item.append(entry.actions);
     }
     entry.actions.inert = true;
@@ -276,17 +292,21 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     const dx = event.clientX - current.x, dy = event.clientY - current.y;
     if (current.state === "pending") {
       if (Math.abs(dx) < SWIPE_SLOP && Math.abs(dy) < SWIPE_SLOP) return true;
+      // Past 10px this press is no longer a tap, even when it never becomes a swipe (R2).
+      current.moved = true;
       if (now() - current.startedAt >= SWIPE_LONG_PRESS
-          || Math.abs(dy) >= SWIPE_SLOP && Math.abs(dy) > Math.abs(dx) / 1.5) { gesture = null; return false; }
+          || Math.abs(dy) >= SWIPE_SLOP && Math.abs(dy) > Math.abs(dx) / 1.5) { spendPress(current.pointerId); gesture = null; return false; }
       if (Math.abs(dx) < SWIPE_SLOP || Math.abs(dx) < Math.abs(dy) * 1.5) return true;
       if (!current.open) {
         const actions = dx < 0 && swipeable(entry) ? executableActions(entry.row) : [];
-        if (!actions.length) { gesture = null; return false; }
+        if (!actions.length) { spendPress(current.pointerId); gesture = null; return false; }
         startDrag(entry, actions);
       } else if (swipeable(entry)) startDrag(entry, entry.swipeActions);
       else { closeRowActions(); return false; }
       current.state = "dragging"; current.width = entry.swipeActions.length * SWIPE_ACTION_WIDTH;
     }
+    // R4: a drag that turns vertical is handed back to scrolling, from where it started.
+    if (Math.abs(dy) >= SWIPE_SLOP && Math.abs(dy) > Math.abs(dx) / 1.5) { abandonGesture(); return false; }
     // No time limit once dragging. Rightward stops at closed; leftward resists past the buttons.
     let offset = Math.min(0, current.base + dx);
     if (offset < -current.width) offset = Math.max(-(current.width + SWIPE_OVERSHOOT), -current.width + (offset + current.width) * .25);
@@ -303,10 +323,11 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     gesture = null;
     if (completed.state === "pending") {
       // A tap on the open row's own surface closes it instead of opening details.
-      if (completed.open) { closeRowActions(); suppressClickUntil = now() + CLICK_SUPPRESS_MS; }
+      if (completed.open || completed.moved) spendPress(completed.pointerId, false);
+      if (completed.open) closeRowActions();
       return;
     }
-    suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+    spendPress(completed.pointerId, false);
     const first = completed.samples[0], last = completed.samples.at(-1), elapsed = last.time - first.time;
     const velocity = elapsed > 0 ? (last.x - first.x) / elapsed : 0;
     const open = completed.open
@@ -321,8 +342,8 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   // pointercancel, lost capture or leaving mid-gesture restore the state before the gesture.
   function abandonGesture() {
     const abandoned = gesture; gesture = null;
+    if (abandoned?.moved) spendPress(abandoned.pointerId);
     if (abandoned?.state !== "dragging") return;
-    suppressClickUntil = now() + CLICK_SUPPRESS_MS;
     if (abandoned.open && swipeEntry === abandoned.entry && swipeable(abandoned.entry)) settleOpen(abandoned.entry);
     else if (swipeEntry === abandoned.entry) closeRowActions();
   }
@@ -334,7 +355,9 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
           || pointers.size > 1 || entry.trigger.contains(event.target) || entry.actions?.contains(event.target)) return;
       const open = swipeEntry === entry && entry.item.dataset.swipe === "open";
       gesture = { entry, pointerId: event.pointerId, x: event.clientX, y: event.clientY, startedAt: now(),
-        state: "pending", open, base: open ? -entry.swipeActions.length * SWIPE_ACTION_WIDTH : 0, width: 0, offset: 0, dx: 0, samples: [] };
+        state: "pending", open, moved: false, base: open ? -entry.swipeActions.length * SWIPE_ACTION_WIDTH : 0, width: 0, offset: 0, dx: 0,
+        // R8: the press itself is the first speed sample, so a flick reported by one move still counts.
+        samples: [{ time: now(), x: event.clientX }] };
     });
     entry.item.addEventListener("pointermove", event => {
       if (gesture?.entry === entry && gesture.pointerId === event.pointerId) trackGesture(event);
@@ -680,6 +703,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
       if (result.metadata.view_version !== listVersion || displayedVersion !== listVersion
           || metadataSignature(result.metadata) !== metadataSignature(displayedMetadata)) throw new ReadError("conflict");
       const row = result.reception, metadata = result.metadata;
+      closeInteractions(); // R5: a row opened while details were loading closes when they appear.
       detailTarget = { key: `${selectedTab}:${id}`, signature: rowSignature(row) };
       const fields = element("dl", undefined, "detail-fields");
       const add = (label, value) => fields.append(element("dt", label), element("dd", String(value ?? "—")));
@@ -701,7 +725,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
       return true;
     } catch (error) {
       if (!current()) return false;
-      closeDetail();
+      closeInteractions(); closeDetail(); // R5: also when the read fails (409, network).
       if (error.code === "auth") {
         lockData("認証を確認できません。再ログインしてください。", { expired: true });
         env.location.replace("/staff/login");
@@ -836,32 +860,39 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     else if (get("detail-view") && !get("detail-view").hidden) { event.preventDefault(); closeDetail({ restoreFocus: true }); }
   }
   function pointerDown(event) {
-    // A new press is an independent tap: only clicks without their own
-    // pointerdown (the tail of a swipe) are suppressed, so a quick tap on a
-    // just-revealed button works at once.
-    suppressClickUntil = 0;
+    // A new press with the same pointerId is an independent tap; expired entries are dropped.
+    spentPresses.delete(event.pointerId);
+    for (const [id, until] of spentPresses) if (until <= now()) spentPresses.delete(id);
     if (["touch", "pen"].includes(event.pointerType)) {
       pointers.add(event.pointerId);
       if (pointers.size > 1 || event.isPrimary === false) abandonGesture();
     }
     if (menuEntry && !get("row-menu").contains(event.target) && !menuEntry.trigger.contains(event.target)) closeMenu();
     // Touching outside the open row only closes it; its click must not reach what lay underneath.
+    // R1: the click of this press waits for its own release, however long it is held.
     if (swipeEntry && !swipeEntry.item.contains(event.target)) {
-      closeRowActions(); suppressClickUntil = now() + CLICK_SUPPRESS_MS;
+      closeRowActions(); spendPress(event.pointerId, true);
     }
   }
   function pointerEnd(event) {
     pointers.delete(event.pointerId);
-    if (gesture && (event.type === "pointercancel" || !gesture.entry.item.contains(event.target))) {
-      if (gesture.state !== "dragging") suppressClickUntil = now() + CLICK_SUPPRESS_MS;
-      abandonGesture();
+    lastReleased = event.pointerId;
+    if (spentPresses.get(event.pointerId) === Infinity) spentPresses.set(event.pointerId, now() + CLICK_SUPPRESS_MS);
+    // R7: only the gesture's own pointer can end it here.
+    if (gesture?.pointerId === event.pointerId && (event.type === "pointercancel" || !gesture.entry.item.contains(event.target))) {
+      spendPress(event.pointerId, false); abandonGesture();
     }
   }
   function suppressClick(event) {
-    if (event.detail !== 0 && now() < suppressClickUntil) {
+    if (event.detail === 0) return; // keyboard activation is never suppressed
+    // A click carries its pointerId where supported; otherwise it follows the last release.
+    const id = Number.isInteger(event.pointerId) && event.pointerId >= 0 ? event.pointerId : lastReleased;
+    if (now() < (spentPresses.get(id) ?? 0)) {
       event.preventDefault(); event.stopImmediatePropagation();
     }
   }
+  // R7: a release lost while the window was inactive must not count as a second finger later.
+  function windowBlur() { pointers.clear(); closeInteractions(); }
   function focusIn(event) {
     if (menuEntry && !get("row-menu").contains(event.target) && event.target !== menuEntry.trigger) closeMenu();
     if (swipeEntry && !swipeEntry.item.contains(event.target)) closeRowActions();
@@ -883,7 +914,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
   doc.addEventListener("click", suppressClick, true); doc.addEventListener("focusin", focusIn);
   doc.addEventListener("visibilitychange", visibility);
   env.addEventListener("pagehide", pause); env.addEventListener("pageshow", resume);
-  env.addEventListener("blur", closeInteractions);
+  env.addEventListener("blur", windowBlur);
 
   function stop() {
     started = false; authVersion += 1; authenticated = false; csrf = ""; logoutCsrf = "";
@@ -905,7 +936,7 @@ export function createStaffApp({ document: doc, fetchImpl, window: env = globalT
     doc.removeEventListener("click", suppressClick, true); doc.removeEventListener("focusin", focusIn);
     doc.removeEventListener("visibilitychange", visibility);
     env.removeEventListener("pagehide", pause); env.removeEventListener("pageshow", resume);
-    env.removeEventListener("blur", closeInteractions);
+    env.removeEventListener("blur", windowBlur);
   }
   return { start, stop, refresh, login, logout, openDetail, closeDetail, selectTab };
 }

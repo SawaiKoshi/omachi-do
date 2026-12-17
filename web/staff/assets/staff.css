@@ -93,6 +93,8 @@ body[data-staff-page="receptions"] .reception-list { margin: 0; padding: 0; }
 body[data-staff-page="receptions"] .reception-row { display: block; position: relative; overflow: hidden; padding: 0; border-top: 0; border-bottom: 1px solid var(--line); background: #eef3f1; touch-action: pan-y pinch-zoom; }
 body[data-staff-page="receptions"] .row-surface { position: relative; min-height: 60px; padding: 3px 12px; gap: 0 12px; background: var(--paper); transform: translateX(var(--row-offset, 0px)); transition: transform 200ms cubic-bezier(.2, .8, .2, 1); }
 .reception-row[data-swipe="dragging"] .row-surface { transition: none; will-change: transform; }
+/* On a horizontally scrolled phone the buttons sit at the visible right edge; the surface ends exactly at their left edge. */
+.reception-row[data-swipe] .row-surface { clip-path: inset(0 var(--row-actions-right, 0px) 0 0); }
 .reception-row[data-swipe="open"] .row-surface { transform: translateX(var(--row-offset, calc(-1 * var(--row-actions-width, 0px)))); }
 .reception-row[data-menu-open="true"] .row-surface { background: #eaf4f0; box-shadow: inset 4px 0 var(--accent); }
 /* Buttons slide in with the surface from the visible right edge (--row-actions-right on phones). */
