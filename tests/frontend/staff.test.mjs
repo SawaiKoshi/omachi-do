@@ -1394,15 +1394,25 @@ test('a touch swipe can cross an unchanged background update without restarting 
   h.controller.stop();
 });
 
+// R9: the swipe must really be dragging (8445) before the target changes.
 test('a changed target cancels a touch swipe that began before its background update', async () => {
   const rows = [reception()];
-  const h = harness({ rows }); await h.start();
-  const item = rowItem(h), start = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 20, clientY: 20 };
+  const h = operationHarness({ rows }); await h.start();
+  const item = rowItem(h), start = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 220, clientY: 20 };
   await item.emit('pointerdown', start);
+  await item.emit('pointermove', { ...start, clientX: 170 });
+  assert.equal(item.dataset.swipe, 'dragging');
   rows[0] = reception(1, { revision: 1 });
   await h.controller.refresh();
-  await item.emit('pointerup', { ...start, clientX: 120 });
+  assertRowClosed(item);
+  await item.emit('pointermove', { ...start, clientX: 100 });
+  await item.emit('pointerup', { ...start, clientX: 100 });
+  assertRowClosed(item);
+  assert.notEqual(rowItem(h), item);
+  assertRowClosed(rowItem(h));
   assert.equal(h.el('row-menu').hidden, true);
+  assert.equal(h.posts().length, 0);
+  h.controller.stop();
 });
 
 test('unchanged background polling does not cancel a pending authenticated detail read', async () => {
@@ -1499,19 +1509,23 @@ test('background updates never blur a focused unchanged row when a preceding rec
 
 test('a failed background fetch cancels an in-flight swipe and cannot reopen a stale menu', async () => {
   let offline = false;
-  const h = harness({ fetch: async url => {
-    if (offline) throw new TypeError('synthetic connection loss');
-    if (url === '/staff/session') return response(session());
-    const view = new URL(url, 'https://staff.localhost').searchParams.get('view');
-    return response(listing(view === 'active' ? [reception()] : [], view));
+  const h = operationHarness({ fetch: async url => {
+    if (offline && url.startsWith('/staff/receptions?')) throw new TypeError('synthetic connection loss');
   } });
   await h.start();
-  const item = rowItem(h), start = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 20, clientY: 20 };
+  const item = rowItem(h), start = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, clientX: 220, clientY: 20 };
   await item.emit('pointerdown', start);
+  await item.emit('pointermove', { ...start, clientX: 170 });
+  assert.equal(item.dataset.swipe, 'dragging');
   offline = true; await h.controller.refresh();
-  await item.emit('pointerup', { ...start, clientX: 120 });
+  assertRowClosed(item);
+  await item.emit('pointermove', { ...start, clientX: 100 });
+  await item.emit('pointerup', { ...start, clientX: 100 });
   assertHidden(h);
+  assertRowClosed(item);
   assert.equal(h.el('row-menu').hidden, true);
+  assert.equal(h.posts().length, 0);
+  h.controller.stop();
 });
 
 test('matching view versions cannot conceal different database identities across pages or tabs', async () => {
@@ -3141,52 +3155,63 @@ for (const [port, action, factory] of [
   [8444, 'call', callHarness], [8445, 'call', operationHarness],
   [8445, 'absent', operationHarness], [8446, 'seat', options => operationHarness({ ...options, seatLab: true })],
 ]) {
-  test(`${port} ${action}: swipe/menu send nothing; one explicit selection validates twice and consecutive rows work`, async () => {
-    const initial = action === 'absent' ? { status: 'called', called_at: '2026-11-01T18:05:00+09:00', allowed_actions: ['absent'] } : {};
-    const h = factory({ rows: [reception(1, initial), reception(2, initial)] });
-    await h.start();
-    const posts = () => h.requests.filter(r => r.method === 'POST' && r.url.endsWith('/operations'));
-    const label = { call: '呼出', absent: '不在', seat: '案内完了' }[action];
-    h.el('reception-scroll').scrollTop = 135;
-    for (let i = 0; i < 2; i++) {
-      const item = rowItem(h, action === 'call' ? i : 0), id = item.dataset.receptionId;
-      // The ellipsis menu still offers the same action and sends nothing by itself.
-      await rowTrigger(item).emit('click');
-      assert.equal(h.el('row-menu').hidden, false);
-      const menuButton = h.el('row-menu-items').children.flatMap(x => x.children).find(b => b.textContent === label);
-      assert.ok(menuButton);
-      assert.equal(menuButton.getAttribute('aria-describedby'), 'row-menu-title row-menu-status row-menu-note');
-      assert.match(h.el('row-menu-status').textContent, /大人 2名.*子供 1名/);
-      await h.el('row-menu-close').emit('click', { detail: 0 });
-      // #25: a left swipe only reveals the button; pressing it is the explicit selection.
-      await swipe(h, item, { dx: -100 });
-      assert.equal(posts().length, i);
-      assert.equal(h.el('row-menu').hidden, true);
-      assert.equal(item.dataset.swipe, 'open');
-      const button = rowActionButtons(item).find(b => b.dataset.action === action);
-      assert.ok(button);
-      assert.match(button.textContent, new RegExp(`^${label}00${i + 1}番$`));
-      assert.match(button.getAttribute('aria-label'), new RegExp(`00${i + 1}番の${label}$`));
-      await button.emit('pointerdown', { pointerId: 2, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 40 });
-      await button.emit('pointerup', { pointerId: 2, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 40 });
-      await Promise.all([button.emit('click', { detail: 1 }), button.emit('click', { detail: 1 }), button.emit('click', { detail: 0 })]);
-      await settle(); await settle();
-      assert.equal(posts().length, i + 1);
-      assert.equal(posts()[i].url, `/staff/receptions/${id}/operations`);
-      assert.equal(JSON.parse(posts()[i].body).action, action);
-      assert.ok(h.requests.filter(r => r.url === `/staff/receptions/${id}/operation-context`).length >= 3);
-      assert.equal(h.el('active-tab').getAttribute('aria-selected'), 'true');
-      assert.equal(h.el('reception-scroll').scrollTop, 135);
-      assert.match(h.el('call-success-message').textContent, /成功.*最新一覧/);
-      if (action === 'seat') assert.equal(h.doc.activeElement, h.el('active-tab'));
-      else if (action === 'absent') {
-        assert.equal(h.doc.activeElement, h.el('active-tab'));
-        await h.el('active-tab').emit('click');
-      } else assert.equal(h.doc.activeElement, rowTrigger(rowItem(h, i)));
-    }
-    assert.equal(new Set(posts().map(p => JSON.parse(p.body).operation_id)).size, 2);
-    h.controller.stop();
-  });
+  // R9: the "⋯" menu path and the left-swipe button path are verified separately,
+  // each with the full original checks (nothing sent on display, one POST for
+  // three presses, validation twice, consecutive rows, scroll and focus).
+  for (const via of ['menu', 'swipe']) {
+    test(`${port} ${action}: ${via === 'menu' ? 'menu' : 'left-swipe buttons'} send nothing; one explicit selection validates twice and consecutive rows work`, async () => {
+      const initial = action === 'absent' ? { status: 'called', called_at: '2026-11-01T18:05:00+09:00', allowed_actions: ['absent'] } : {};
+      const h = factory({ rows: [reception(1, initial), reception(2, initial)] });
+      await h.start();
+      const posts = () => h.requests.filter(r => r.method === 'POST' && r.url.endsWith('/operations'));
+      const label = { call: '呼出', absent: '不在', seat: '案内完了' }[action];
+      h.el('reception-scroll').scrollTop = 135;
+      for (let i = 0; i < 2; i++) {
+        const item = rowItem(h, action === 'call' ? i : 0), id = item.dataset.receptionId;
+        let button;
+        if (via === 'menu') {
+          await rowTrigger(item).emit('click');
+          assert.equal(posts().length, i);
+          assert.equal(h.el('row-menu').hidden, false);
+          const buttons = h.el('row-menu-items').children.flatMap(x => x.children);
+          button = buttons.find(b => b.textContent === label);
+          assert.ok(button);
+          assert.equal(button.getAttribute('aria-describedby'), 'row-menu-title row-menu-status row-menu-note');
+          assert.match(h.el('row-menu-status').textContent, /大人 2名.*子供 1名/);
+          button.focus();
+        } else {
+          // #25: a left swipe only reveals the button; pressing it is the explicit selection.
+          await swipe(h, item, { dx: -100 });
+          assert.equal(posts().length, i);
+          assert.equal(h.el('row-menu').hidden, true);
+          assert.equal(item.dataset.swipe, 'open');
+          button = rowActionButtons(item).find(b => b.dataset.action === action);
+          assert.ok(button);
+          assert.match(button.textContent, new RegExp(`^${label}00${i + 1}番$`));
+          assert.match(button.getAttribute('aria-label'), new RegExp(`00${i + 1}番の${label}$`));
+          await button.emit('pointerdown', { pointerId: 2, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 40 });
+          await button.emit('pointerup', { pointerId: 2, pointerType: 'touch', isPrimary: true, button: 0, clientX: 300, clientY: 40 });
+        }
+        const detail = via === 'menu' ? 0 : 1;
+        await Promise.all([button.emit('click', { detail }), button.emit('click', { detail }), button.emit('click', { detail: 0 })]);
+        await settle(); await settle();
+        assert.equal(posts().length, i + 1);
+        assert.equal(posts()[i].url, `/staff/receptions/${id}/operations`);
+        assert.equal(JSON.parse(posts()[i].body).action, action);
+        assert.ok(h.requests.filter(r => r.url === `/staff/receptions/${id}/operation-context`).length >= 3);
+        assert.equal(h.el('active-tab').getAttribute('aria-selected'), 'true');
+        assert.equal(h.el('reception-scroll').scrollTop, 135);
+        assert.match(h.el('call-success-message').textContent, /成功.*最新一覧/);
+        if (action === 'seat') assert.equal(h.doc.activeElement, h.el('active-tab'));
+        else if (action === 'absent') {
+          assert.equal(h.doc.activeElement, h.el('active-tab'));
+          await h.el('active-tab').emit('click');
+        } else assert.equal(h.doc.activeElement, rowTrigger(rowItem(h, i)));
+      }
+      assert.equal(new Set(posts().map(p => JSON.parse(p.body).operation_id)).size, 2);
+      h.controller.stop();
+    });
+  }
 
   for (const change of ['removed', 'revision', 'state', 'auth']) {
     test(`${port} ${action}: a ${change} change during the second context prevents UUID and POST`, async () => {
@@ -4019,4 +4044,206 @@ test('swipe styles follow the finger, respect reduced motion and keep 96px high-
     assert.ok(1.05 / (luminance(hex) + 0.05) >= 4.5, `${action} ${hex} keeps 4.5:1 against white text`);
   }
   assert.doesNotMatch(html, /右スワイプ/);
+});
+
+// #25 review (R1–R8): each test keeps the reviewer's reproduction.
+test('R1: an outside press held longer than 500ms only closes the open row; its click never logs out', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), logout = h.el('logout-button');
+  await swipe(h, item, { dx: -100 });
+  const press = { pointerType: 'mouse', pointerId: 1, isPrimary: true, button: 0, clientX: 900, clientY: 20 };
+  await logout.emit('pointerdown', press);
+  assertRowClosed(item);
+  await h.tick(510);
+  await logout.emit('pointerup', press);
+  const click = await logout.emit('click', { detail: 1, pointerId: 1 });
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(h.requests.filter(r => r.method === 'DELETE').length, 0);
+  assert.equal(h.el('staff-view').hidden, false);
+  // The next, independent press on the same button works.
+  await logout.emit('pointerdown', press); await logout.emit('pointerup', press);
+  await logout.emit('click', { detail: 1, pointerId: 1 });
+  assert.equal(h.requests.filter(r => r.method === 'DELETE').length, 1);
+  h.controller.stop();
+});
+
+test('R1: another finger pressing meanwhile does not release the outside press, and its own tap still works', async () => {
+  const h = operationHarness({ rows: [reception(1), reception(2)] }); await h.start();
+  const first = rowItem(h, 0), second = rowItem(h, 1), logout = h.el('logout-button');
+  await swipe(h, first, { dx: -100 });
+  const a = touch({ pointerId: 5, clientX: 900, clientY: 20 }), b = touch({ pointerId: 6, isPrimary: false });
+  await logout.emit('pointerdown', a);
+  assertRowClosed(first);
+  const ticket = rowCells(second)[0];
+  await ticket.emit('pointerdown', b);
+  await h.tick(200);
+  await ticket.emit('pointerup', b);
+  await logout.emit('pointerup', a);
+  const click = await logout.emit('click', { detail: 1, pointerId: 5 });
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(h.requests.filter(r => r.method === 'DELETE').length, 0);
+  const other = await ticket.emit('click', { detail: 1, pointerId: 6 });
+  assert.equal(other.defaultPrevented, false, 'the other finger\'s own tap is not swallowed');
+  assert.equal(h.el('detail-view').hidden, false);
+  // A tap right after revealing the buttons is still immediate.
+  await h.el('detail-close').emit('click', { detail: 0 });
+  await swipe(h, first, { dx: -100, pointerId: 7 });
+  const [button] = rowActionButtons(first), tap = touch({ pointerId: 8 });
+  await button.emit('pointerdown', tap); await button.emit('pointerup', tap);
+  assert.equal((await button.emit('click', { detail: 1, pointerId: 8 })).defaultPrevented, false);
+  await settle(); await settle();
+  assert.equal(h.posts().length, 1);
+  h.controller.stop();
+});
+
+for (const [name, setup, options] of [
+  ['a rightward move on a closed row', 'lab', { dx: 15 }],
+  ['a leftward move on read-only 8443', 'readonly', { dx: -15 }],
+  ['a leftward move on a row without an executable action', 'none', { dx: -15 }],
+  ['a move after a long press', 'long', { dx: -15 }],
+]) {
+  test(`R2: ${name} is not a tap, so its click on the number never opens details`, async () => {
+    const h = setup === 'readonly' ? harness({ rows: [reception()] })
+      : operationHarness(setup === 'none' ? { row: { allowed_actions: ['cancel'] } } : {});
+    await h.start();
+    const item = rowItem(h), ticket = rowCells(item)[0], p = touch({ clientX: 30 });
+    await ticket.emit('pointerdown', p);
+    if (setup === 'long') await h.tick(1300);
+    await ticket.emit('pointermove', { ...p, clientX: 30 + options.dx, clientY: 42 });
+    await ticket.emit('pointerup', { ...p, clientX: 30 + options.dx, clientY: 42 });
+    assertRowClosed(item);
+    const click = await ticket.emit('click', { detail: 1 });
+    assert.equal(click.defaultPrevented, true);
+    assert.equal(h.requests.filter(r => r.url.endsWith('/operation-context')).length, 0);
+    assert.equal(h.el('detail-view').hidden, true);
+    // The next independent tap and a keyboard click both still work.
+    await ticket.emit('pointerdown', touch({ pointerId: 2 })); await ticket.emit('pointerup', touch({ pointerId: 2 }));
+    await ticket.emit('click', { detail: 1 });
+    assert.equal(h.el('detail-view').hidden, false);
+    await h.el('detail-close').emit('click', { detail: 0 });
+    await swipe(h, item, { dx: 15, pointerId: 3 });
+    await ticket.emit('click', { detail: 0 });
+    assert.equal(h.el('detail-view').hidden, false);
+    h.controller.stop();
+  });
+}
+
+test('R4: a drag that turns vertical after it started returns to closed and its click is ignored', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), ticket = rowCells(item)[0], p = touch();
+  await ticket.emit('pointerdown', p);
+  await ticket.emit('pointermove', { ...p, clientX: 287, clientY: 40 });
+  assert.equal(item.dataset.swipe, 'dragging');
+  await item.emit('pointermove', { ...p, clientX: 250, clientY: 180 });
+  assertRowClosed(item);
+  await item.emit('pointermove', { ...p, clientX: 245, clientY: 190 });
+  await item.emit('pointerup', { ...p, clientX: 245, clientY: 190 });
+  assertRowClosed(item);
+  assert.equal((await ticket.emit('click', { detail: 1 })).defaultPrevented, true);
+  assert.equal(h.el('detail-view').hidden, true);
+  // A vertical drift on an open row restores it open.
+  await swipe(h, item, { dx: -100, pointerId: 2 });
+  const q = touch({ pointerId: 3 });
+  await item.emit('pointerdown', q);
+  await item.emit('pointermove', { ...q, clientX: 320 });
+  await item.emit('pointermove', { ...q, clientX: 330, clientY: 120 });
+  assert.equal(item.dataset.swipe, 'open');
+  await item.emit('pointerup', { ...q, clientX: 400, clientY: 120 });
+  assert.equal(item.dataset.swipe, 'open');
+  assert.equal(h.posts().length, 0);
+  h.controller.stop();
+});
+
+for (const failure of [409, 'network', 'success']) {
+  test(`R5: a delayed detail read ending in ${failure} closes a row opened meanwhile`, async () => {
+    const pending = deferred();
+    const h = operationHarness({ rows: [reception(1), reception(2)], context: (_, n) => n === 1 ? pending.promise : undefined });
+    await h.start();
+    const opening = rowCells(rowItem(h, 0))[0].emit('click', { detail: 0 }); await settle();
+    const other = rowItem(h, 1);
+    await swipe(h, other, { dx: -100 });
+    assert.equal(other.dataset.swipe, 'open');
+    if (failure === 'network') pending.reject(new TypeError('synthetic connection loss'));
+    else if (failure === 409) pending.resolve(response({}, 409));
+    else pending.resolve(response({ metadata: metadata(), reception: reception(1) }));
+    await opening; await settle();
+    assertRowClosed(other);
+    assert.equal(h.el('detail-view').hidden, failure !== 'success');
+    assert.equal(h.posts().length, 0);
+    h.controller.stop();
+  });
+}
+
+test('R6: mid-way through a horizontal scroll the covered surface is clipped and its covered "⋯" cannot take focus', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), scroll = h.el('reception-scroll'), trigger = rowTrigger(item), ticket = rowCells(item)[0];
+  // Row 600px, visible 360px from scrollLeft 180: the visible right edge is at 540px.
+  Object.assign(scroll, { clientWidth: 360, scrollLeft: 180 }); item.clientWidth = 600;
+  Object.assign(trigger, { offsetLeft: 540, offsetWidth: 48 }); Object.assign(ticket, { offsetLeft: 12, offsetWidth: 150 });
+  await swipe(h, item, { dx: -100 });
+  assert.equal(item.dataset.swipe, 'open');
+  // Buttons span 444–540px; the surface is clipped at its local 540px, i.e. 444px after moving 96px left.
+  assert.equal(item.style.getPropertyValue('--row-actions-right'), '60px');
+  assert.equal(trigger.inert, true, 'the "⋯" under the buttons is out of the focus order');
+  assert.ok(!ticket.inert, 'the visible number stays usable');
+  await h.doc.emit('keydown', { key: 'Escape' });
+  assertRowClosed(item);
+  assert.equal(trigger.inert, false);
+  assert.equal(h.doc.activeElement, trigger, 'Escape still returns focus to "⋯"');
+  await swipe(h, item, { dx: -100, pointerId: 2 });
+  assert.equal(trigger.inert, true);
+  await rowActionButtons(item)[0].emit('click', { detail: 0 }); await settle(); await settle();
+  assert.equal(trigger.inert, false);
+  assert.equal(h.posts().length, 1);
+  // Without horizontal scrolling nothing is covered.
+  await h.el('active-tab').emit('click');
+  const next = rowItem(h); Object.assign(scroll, { clientWidth: 1000, scrollLeft: 0 }); next.clientWidth = 1000;
+  Object.assign(rowTrigger(next), { offsetLeft: 940, offsetWidth: 48 });
+  const css = readFileSync(new URL('../../web/staff/assets/staff.css', import.meta.url), 'utf8');
+  assert.match(css, /\[data-swipe\] \.row-surface \{[^}]*clip-path: inset\(0 var\(--row-actions-right, 0px\) 0 0\)/);
+  h.controller.stop();
+});
+
+test('R6: with no horizontal scroll the "⋯" stays focusable while the row is open', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), scroll = h.el('reception-scroll'), trigger = rowTrigger(item);
+  Object.assign(scroll, { clientWidth: 1000, scrollLeft: 0 }); item.clientWidth = 1000;
+  Object.assign(trigger, { offsetLeft: 940, offsetWidth: 48 });
+  await swipe(h, item, { dx: -100 });
+  assert.equal(item.style.getPropertyValue('--row-actions-right'), '0px');
+  assert.ok(!trigger.inert);
+  h.controller.stop();
+});
+
+test('R7: another pointer\'s cancel does not end a drag, and blur forgets pointers whose release never arrived', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), p = touch();
+  await item.emit('pointerdown', p);
+  await item.emit('pointermove', { ...p, clientX: 250 });
+  await h.doc.emit('pointercancel', touch({ pointerId: 9 }));
+  assert.equal(item.dataset.swipe, 'dragging');
+  await item.emit('pointermove', { ...p, clientX: 180 });
+  await item.emit('pointerup', { ...p, clientX: 180 });
+  assert.equal(item.dataset.swipe, 'open');
+  await h.env.emit('blur');
+  assertRowClosed(item);
+  // Pointer 2 goes down, the window loses focus, and its pointerup never reaches the page.
+  await item.emit('pointerdown', touch({ pointerId: 2 }));
+  await h.env.emit('blur');
+  await swipe(h, item, { dx: -100, pointerId: 3 });
+  assert.equal(item.dataset.swipe, 'open', 'the next swipe is not mistaken for a second finger');
+  h.controller.stop();
+});
+
+test('R8: a fast flick reported by a single move still opens the row', async () => {
+  const h = operationHarness(); await h.start();
+  const item = rowItem(h), p = touch();
+  await item.emit('pointerdown', p);
+  await h.tick(30);
+  await item.emit('pointermove', { ...p, clientX: 270 });
+  await h.tick(5);
+  await item.emit('pointerup', { ...p, clientX: 270 });
+  assert.equal(item.dataset.swipe, 'open');
+  assert.equal(h.posts().length, 0);
+  h.controller.stop();
 });
